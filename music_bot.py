@@ -712,6 +712,37 @@ async def on_command_error(ctx, error):
     await reply(ctx, f"❌ {error}")
 
 
+@main.command()
+async def test(ctx):
+    """Joue un bip de 5 s et affiche l'état du vocal."""
+    from importlib.metadata import version, PackageNotFoundError
+    p = await get_player(ctx.author, ctx.channel.id)
+    vc = p.vc
+    if vc.is_playing() or vc.is_paused():
+        return await reply(ctx, "Fais m!stop puis relance m!test.")
+    def v(name):
+        try:
+            return version(name)
+        except PackageNotFoundError:
+            return "ABSENT"
+    vc.play(discord.FFmpegPCMAudio("sine=frequency=440:duration=5", executable=FFMPEG,
+                                   before_options="-f lavfi", options="-vn", stderr=sys.stderr))
+    await asyncio.sleep(3)
+    conn = getattr(vc, "_connection", None)
+    dave = getattr(conn, "dave_session", None)
+    me = vc.guild.me.voice
+    report = "\n".join([
+        f"discord.py {v('discord.py')}, davey {v('davey')}, PyNaCl {v('PyNaCl')}",
+        f"connecté: {vc.is_connected()}, lecture: {vc.is_playing()}",
+        f"opus chargé: {discord.opus.is_loaded()}",
+        f"DAVE version: {getattr(conn, 'dave_protocol_version', '?')}, prêt: {getattr(dave, 'ready', '?')}",
+        f"mute serveur: {me.mute if me else '?'}, suppress: {me.suppress if me else '?'}",
+        f"paquets envoyés: {getattr(vc, 'sequence', '?')}, latence: {vc.latency:.2f}s",
+    ])
+    print(report, flush=True)
+    await reply(ctx, f"## 🔧 Test\n{report}")
+
+
 # ---------- Événements et lancement ----------
 def auto_leave(idx, bot):
     async def on_voice_state_update(member, before, after):
