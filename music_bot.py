@@ -6,7 +6,9 @@ from discord.ext import commands
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 # TOKENS = token1,token2,token3 (le 1er lit les commandes, les 3 jouent)
-TOKENS = [t.strip() for t in os.getenv("TOKENS", "").split(",") if t.strip()]
+ENV = {k.strip().upper(): v for k, v in os.environ.items()}
+RAW = ENV.get("TOKENS") or ENV.get("TOKEN") or ENV.get("DISCORD_TOKEN") or ""
+TOKENS = [t.strip().strip("\"'") for t in RAW.split(",") if t.strip().strip("\"'")]
 PREFIX = "m!"
 BANNER = os.getenv("BANNER_URL")  # lien direct vers ta bannière (optionnel)
 FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
@@ -717,5 +719,6 @@ async def run():
 
 if __name__ == "__main__":
     if not TOKENS:
-        raise SystemExit("Ajoute la variable TOKENS")
+        found = [k for k in os.environ if "TOK" in k.upper()]
+        raise SystemExit(f"Aucun token lu. Variables contenant TOK : {found or 'aucune'} (vide si listée ici)")
     asyncio.run(run())
