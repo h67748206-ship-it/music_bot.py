@@ -115,6 +115,12 @@ class Player:
                 except Exception as e:
                     print("Lecture:", e)
                     self.current = None
+                    if re.search(r"youtube\.com|youtu\.be", t["url"]):
+                        found = await search(clean(t["title"]), "sc")
+                        if found:
+                            self.queue.insert(0, found[0])
+                            await self.say(card(f"🔁 YouTube bloque, je passe sur SoundCloud : **{found[0]['title']}**"))
+                            continue
                     await self.say(card(f"❌ Impossible de lire **{t['title']}**"))
                     continue
                 await self.send_card()
@@ -335,6 +341,22 @@ async def on_control(i: discord.Interaction):
     await i.followup.send(msg, ephemeral=True)
 
 
+def clean(title):
+    return re.sub(r"[\(\[].*?[\)\]]", "", title).strip() or title
+
+
+async def youtube_title(url):
+    if not re.search(r"youtube\.com|youtu\.be", url):
+        return None
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as s:
+            async with s.get("https://www.youtube.com/oembed", params={"url": url, "format": "json"}) as r:
+                return (await r.json()).get("title") if r.status == 200 else None
+    except Exception as e:
+        print("Titre:", e)
+        return None
+
+
 def to_track(e):
     return {"title": e.get("title") or "Sans titre", "artist": e.get("uploader") or e.get("channel") or "Inconnu",
             "url": e.get("webpage_url") or e.get("url"), "duration": e.get("duration") or 0}
@@ -342,8 +364,8 @@ def to_track(e):
 
 async def search(query, source=None):
     engines = {"yt": ("ytsearch", "YouTube"), "sc": ("scsearch", "SoundCloud")}
-    keys = [source] if source else ["yt", "sc"]
-    n = 10 if source else 5
+    keys = [source] if source else (["yt", "sc"] if "cookiefile" in YDL else ["sc"])
+    n = 10 if len(keys) == 1 else 5
     results = await asyncio.gather(*(extract(f"{engines[k][0]}{n}:{query}") for k in keys),
                                    return_exceptions=True)
     tracks = []
@@ -383,8 +405,7 @@ def search_view(tracks, author, channel_id):
         await p.next()
         await p.update_card()
     select.callback = pick
-    return card(lines, "-# Sources : YouTube + SoundCloud\n-# Une seule : `yt nom` ou `sc nom`\n"
-                       "-# Bandcamp, Mixcloud : colle le lien", rows=[[select]])
+    return card(lines, "-# Source : SoundCloud\n-# Bandcamp, Mixcloud : colle le lien", rows=[[select]])
 
 
 async def get_player(member, channel_id, join=True, wanted=None):
@@ -542,7 +563,12 @@ async def play(ctx, *, query):
             info = await extract(query)
         except Exception as e:
             print(e)
-            return await reply(ctx, "❌ Lien illisible.")
+            title = await youtube_title(query)
+            found = await search(clean(title), "sc") if title else []
+            if not found:
+                return await reply(ctx, "❌ Lien illisible.")
+            info = {"title": found[0]["title"], "uploader": found[0]["artist"],
+                    "url": found[0]["url"], "duration": found[0]["duration"]}
     entries = info.get("entries") if "entries" in info else [info]
     tracks = [to_track(e) for e in list(entries)[:100] if e]
     if not tracks:
