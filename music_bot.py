@@ -1,4 +1,4 @@
-import io, os, re, time, random, asyncio, sqlite3
+import io, os, re, sys, time, random, asyncio, sqlite3, tempfile
 import aiohttp, discord, imageio_ffmpeg, yt_dlp
 from aiohttp import web
 from discord import ui
@@ -53,6 +53,23 @@ async def extract(query, flat=True):
     return await asyncio.to_thread(run)
 
 
+async def download(url, name):
+    """Télécharge la musique : FFmpeg lit ensuite un fichier local."""
+    opts = {**YDL, "extract_flat": False, "noplaylist": True, "overwrites": True,
+            "outtmpl": os.path.join(tempfile.gettempdir(), name + ".%(ext)s"),
+            "max_filesize": 60 * 1024 * 1024, "ffmpeg_location": FFMPEG}
+    def run():
+        with yt_dlp.YoutubeDL(opts) as y:
+            info = y.extract_info(url, download=True)
+            if "entries" in info:
+                info = info["entries"][0]
+            path = info["requested_downloads"][0]["filepath"]
+            if not os.path.exists(path):
+                raise RuntimeError("fichier absent (trop gros ?)")
+            return info, path
+    return await asyncio.to_thread(run)
+
+
 class Player:
     def __init__(self, idx, guild, channel_id):
         self.idx, self.guild, self.text_id = idx, guild, channel_id
@@ -96,22 +113,20 @@ class Player:
             while self.queue:
                 t = self.queue.pop(0)
                 try:
-                    info = await extract(t["url"], flat=False)
-                    if "entries" in info:
-                        info = info["entries"][0]
+                    info, path = await download(t["url"], f"music_{self.idx}_{self.guild.id}")
                     t["title"] = info.get("title") or t["title"]
                     t["artist"] = info.get("artist") or info.get("uploader") or "Inconnu"
-                    headers = "".join(f"{k}: {v}\r\n" for k, v in info.get("http_headers", {}).items())
-                    src = discord.FFmpegPCMAudio(
-                        info["url"], executable=FFMPEG,
-                        before_options=f'-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -headers "{headers}"',
-                        options="-vn")
+                    size = os.path.getsize(path)
+                    print(f"Fichier prêt : {t['title']} ({size // 1024} Ko)", flush=True)
+                    src = discord.FFmpegPCMAudio(path, executable=FFMPEG, stderr=sys.stderr,
+                                                 before_options="-loglevel warning", options="-vn")
                     loop = asyncio.get_running_loop()
                     t["duration"] = info.get("duration") or t.get("duration") or 0
                     self.png = await make_image(t, info.get("thumbnail"))
                     self.current, self.started, self.paused_at = t, time.time(), None
                     vc.play(discord.PCMVolumeTransformer(src, self.volume),
-                            after=lambda e: asyncio.run_coroutine_threadsafe(self.ended(), loop))
+                            after=lambda e: (print(f"Fin de lecture, erreur : {e}", flush=True),
+                                             asyncio.run_coroutine_threadsafe(self.ended(), loop)))
                 except Exception as e:
                     print("Lecture:", e)
                     self.current = None
