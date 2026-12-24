@@ -759,6 +759,126 @@ async def test(ctx):
     await reply(ctx, f"## 🔧 Test\n{report}")
 
 
+# ---------- Stats vocales ----------
+db.execute("CREATE TABLE IF NOT EXISTS voc(guild INT, user INT, secs INT, PRIMARY KEY(guild,user))")
+joined = {}  # (guild, user) -> heure d'arrivée
+
+
+def fmt(sec):
+    h, m = divmod(int(sec) // 60, 60)
+    return f"{h} h {m:02}" if h else f"{m} min"
+
+
+def total_voc(gid, uid):
+    row = db.execute("SELECT secs FROM voc WHERE guild=? AND user=?", (gid, uid)).fetchone()
+    start = joined.get((gid, uid))
+    return (row[0] if row else 0) + (int(time.time() - start) if start else 0)
+
+
+@main.listen("on_voice_state_update")
+async def track_voc(member, before, after):
+    if member.bot:
+        return
+    key = (member.guild.id, member.id)
+    if after.channel and after.channel != member.guild.afk_channel:
+        joined.setdefault(key, time.time())
+    elif key in joined:
+        secs = int(time.time() - joined.pop(key))
+        db.execute("INSERT INTO voc VALUES(?,?,?) ON CONFLICT(guild,user) DO UPDATE SET secs=secs+excluded.secs",
+                   (*key, secs))
+        db.commit()
+
+
+@main.listen("on_ready")
+async def already_in_voice():
+    for g in main.guilds:
+        for ch in g.voice_channels:
+            for uid in ch.voice_states:
+                m = g.get_member(uid)
+                if ch != g.afk_channel and not (m and m.bot):
+                    joined.setdefault((g.id, uid), time.time())
+
+
+@main.command()
+async def voc(ctx):
+    bot_ids = {b.user.id for b in BOTS if b.user}
+    blocks, total, muted, stream, cam = [], 0, 0, 0, 0
+    for ch in [*ctx.guild.voice_channels, *ctx.guild.stage_channels]:
+        states = {u: v for u, v in ch.voice_states.items()
+                  if u not in bot_ids and not getattr(ctx.guild.get_member(u), "bot", False)}
+        if not states:
+            continue
+        total += len(states)
+        muted += sum(v.self_mute or v.mute for v in states.values())
+        stream += sum(v.self_stream for v in states.values())
+        cam += sum(v.self_video for v in states.values())
+        names = ", ".join(f"<@{u}>" for u in list(states)[:20])
+        blocks.append(f"**{ch.name}** ({len(states)})\n{names}")
+    head = f"## {E_VOLUME} {total} en vocal\n🔇 {muted} muets, 🖥️ {stream} en stream, 📷 {cam} en caméra"
+    await ctx.send(view=card(head, "\n".join(blocks)[:3000] or "Personne en vocal."))
+
+
+@main.command()
+async def top(ctx):
+    gid = ctx.guild.id
+    users = {r[0] for r in db.execute("SELECT user FROM voc WHERE guild=?", (gid,))}
+    users |= {u for g, u in joined if g == gid}
+    rank = sorted(users, key=lambda u: total_voc(gid, u), reverse=True)[:10]
+    lines = "\n".join(f"`{n}.` <@{u}> : {fmt(total_voc(gid, u))}" for n, u in enumerate(rank, 1))
+    await reply(ctx, f"## {E_CHECK} Top vocal\n{lines or 'Aucune donnée.'}")
+
+
+@main.command()
+async def stats(ctx, member: discord.Member = None):
+    member = member or ctx.author
+    await reply(ctx, f"## {E_CALL} {member.display_name}\nTemps en vocal : {fmt(total_voc(ctx.guild.id, member.id))}")
+
+
+# ---------- Roulette vocale ----------
+db.execute("CREATE TABLE IF NOT EXISTS roulette(guild INT PRIMARY KEY, channel INT)")
+
+
+@main.command()
+@commands.has_permissions(manage_guild=True)
+async def roulette(ctx, channel: discord.VoiceChannel = None):
+    """Choisit (ou crée) le salon roulette. m!roulette off pour le désactiver."""
+    if not channel:
+        channel = await ctx.guild.create_voice_channel("🎲 Roulette")
+    db.execute("REPLACE INTO roulette VALUES(?,?)", (ctx.guild.id, channel.id))
+    db.commit()
+    await reply(ctx, f"## 🎲 Roulette activée\nRejoins {channel.mention} pour être envoyé au hasard.")
+
+
+@main.command()
+@commands.has_permissions(manage_guild=True)
+async def rouletteoff(ctx):
+    db.execute("DELETE FROM roulette WHERE guild=?", (ctx.guild.id,))
+    db.commit()
+    await reply(ctx, "🎲 Roulette désactivée")
+
+
+@main.listen("on_voice_state_update")
+async def spin(member, before, after):
+    if member.bot or not after.channel or before.channel == after.channel:
+        return
+    guild = member.guild
+    row = db.execute("SELECT channel FROM roulette WHERE guild=?", (guild.id,)).fetchone()
+    if not row or after.channel.id != row[0]:
+        return
+    choices = []
+    for ch in guild.voice_channels:
+        perms = ch.permissions_for(member)
+        full = ch.user_limit and len(ch.voice_states) >= ch.user_limit
+        if ch.id != row[0] and ch != guild.afk_channel and ch != before.channel \
+                and perms.view_channel and perms.connect and not full:
+            choices.append(ch)
+    if choices:
+        try:
+            await member.move_to(random.choice(choices), reason="Roulette vocale")
+        except discord.HTTPException as e:
+            print("Roulette:", e)
+
+
 # ---------- Événements et lancement ----------
 def auto_leave(idx, bot):
     async def on_voice_state_update(member, before, after):
