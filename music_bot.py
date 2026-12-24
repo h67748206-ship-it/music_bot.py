@@ -31,6 +31,22 @@ main = commands.Bot(command_prefix=PREFIX, intents=intents, help_command=None,
 BOTS = [main] + [discord.Client(intents=discord.Intents.default()) for _ in TOKENS[1:]]
 players = {}  # (index du bot, guild_id) -> Player
 
+E_KEY = "<:messagekey:1585689106694930583>"
+E_MUSIC = "<:music:1585689126785785938>"
+E_CHECK = "<:rosettediscountcheck:1585689089464729734>"
+E_CALL = "<:phonecall:1585688011503304824>"
+E_HEART = "<:heart:1585691452900380816>"
+E_STOP = "<:stop:1585691632181841940>"
+E_VOLUME = "<:volume:1585691655384866956>"
+E_LOOP = "<:loop:1585691475654479963>"
+E_LYRICS = "<:lyrics:1585691492301676796>"
+E_NEXT = "<:next:1585691512329470012>"
+E_PAUSE = "<:pause:1585691532923768934>"
+E_PLAY = "<:play:1585691552456384543>"
+E_PREVIOUS = "<:previous:1585691572748427464>"
+E_QUEUE = "<:queue:1585691600590209216>"
+E_SETTINGS = "<:settings:1585691617031888986>"
+
 
 def card(*blocks, rows=()):
     view = ui.LayoutView(timeout=None)
@@ -276,20 +292,20 @@ def player_view(p):
     box = ui.Container()
     box.add_item(ui.MediaGallery(discord.MediaGalleryItem("attachment://np.png")))
     if paused:
-        status = "⏸️ En pause"
+        status = f"{E_PAUSE} En pause"
     else:
         end = f", fin <t:{int(p.started + t['duration'])}:R>" if t["duration"] else ""
-        status = f"▶️ Lancé <t:{int(p.started)}:R>{end}"
+        status = f"{E_PLAY} Lancé <t:{int(p.started)}:R>{end}"
     mode = {"off": "aucune", "track": "musique", "queue": "file"}[p.loop]
     box.add_item(ui.TextDisplay(f"{status}, `{duration(t['duration'])}`\n"
-                                f"-# 🔊 {int(p.volume * 100)} %, 🔁 {mode}, 📋 {len(p.queue)} en attente"))
+                                f"-# {E_VOLUME} {int(p.volume * 100)} %, {E_LOOP} {mode}, {E_QUEUE} {len(p.queue)} en attente"))
     def button(action, emoji, label=None, style=discord.ButtonStyle.secondary):
         return ui.Button(emoji=emoji, label=label, style=style, custom_id=f"ctl:{p.idx}:{action}")
-    box.add_item(ui.ActionRow(button("previous", "⏮️"), button("pause", "▶️" if paused else "⏸️"),
-                              button("skip", "⏭️"), button("loop", "🔁"),
-                              button("stop", "⏹️", style=discord.ButtonStyle.danger)))
-    box.add_item(ui.ActionRow(button("like", "❤️"), button("session", "⚙️", "Gère ta session"),
-                              button("lyrics", "📄", "Paroles")))
+    box.add_item(ui.ActionRow(button("previous", E_PREVIOUS), button("pause", E_PLAY if paused else E_PAUSE),
+                              button("skip", E_NEXT), button("loop", E_LOOP),
+                              button("stop", E_STOP, style=discord.ButtonStyle.danger)))
+    box.add_item(ui.ActionRow(button("like", E_HEART), button("session", E_SETTINGS, "Gère ta session"),
+                              button("lyrics", E_LYRICS, "Paroles")))
     view.add_item(box)
     return view
 
@@ -309,7 +325,7 @@ def session_view(p):
         b.callback = click
         return b
     lines = "\n".join(f"`{n}.` {t['title'][:70]}" for n, t in enumerate(p.queue[:10], 1)) or "File vide"
-    return card(f"## ⚙️ Ta session\n🔊 {int(p.volume * 100)} %", lines, rows=[[
+    return card(f"## {E_SETTINGS} Ta session\n{E_VOLUME} {int(p.volume * 100)} %", lines, rows=[[
         button("Volume -10", lambda: setattr(p, "volume", max(0.01, p.volume - 0.1))),
         button("Volume +10", lambda: setattr(p, "volume", min(5.0, p.volume + 0.1))),
         button("Mélanger", lambda: random.shuffle(p.queue)),
@@ -492,14 +508,14 @@ class Panel(ui.LayoutView):
             name = bot.user.name if bot.user else f"Bot {idx+1}"
             busy = (idx, guild_id) in players
             free += not busy
-            lines.append(f"{'🔴' if busy else '✅'} **{name}** {'occupé' if busy else 'libre'}")
-            options.append(discord.SelectOption(label=f"Appeler {name}", value=str(idx), emoji="🎧"))
+            lines.append(f"{'🔴' if busy else E_CHECK} **{name}** {'occupé' if busy else 'libre'}")
+            options.append(discord.SelectOption(label=f"Appeler {name}", value=str(idx), emoji=E_CALL))
         options.append(discord.SelectOption(label="Voir le guide", value="guide", emoji="📖"))
-        box.add_item(ui.TextDisplay("## 🎵 Musique en vocal"))
+        box.add_item(ui.TextDisplay(f"## {E_MUSIC} Musique en vocal"))
         box.add_item(ui.Separator())
-        box.add_item(ui.TextDisplay(f"> 🤖 **Bots libres** {free} sur {len(BOTS)}\n> " + "\n> ".join(lines)))
+        box.add_item(ui.TextDisplay(f"> {E_CALL} **Bots libres** {free} sur {len(BOTS)}\n> " + "\n> ".join(lines)))
         box.add_item(ui.Separator())
-        box.add_item(ui.TextDisplay("> **Commandes** `m!play` `m!skip` `m!pause` `m!resume` `m!queue` `m!stop`\n"
+        box.add_item(ui.TextDisplay(f"> {E_KEY} **Commandes** `m!play` `m!skip` `m!pause` `m!resume` `m!queue` `m!stop`\n"
                                     "-# Le bot rejoint ton salon et repart tout seul quand il se vide"))
         self.select = ui.Select(placeholder="Appeler un bot, ou voir le guide",
                                 options=options, custom_id="panel")
