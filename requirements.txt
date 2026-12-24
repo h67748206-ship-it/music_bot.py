@@ -1,4 +1,5 @@
 discord.py[voice]>=2.7
+davey==0.1.7
 yt-dlp[default]
 deno
 imageio-ffmpeg
