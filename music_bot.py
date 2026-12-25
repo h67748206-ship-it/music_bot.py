@@ -96,7 +96,7 @@ class Player:
         self.lock = asyncio.Lock()
         self.started = 0
         self.paused_at = None
-        self.msg, self.png = None, None
+        self.msg, self.png, self.color = None, None, None
 
     @property
     def vc(self):
@@ -138,7 +138,7 @@ class Player:
                                                  before_options="-loglevel warning", options="-vn")
                     loop = asyncio.get_running_loop()
                     t["duration"] = info.get("duration") or t.get("duration") or 0
-                    self.png = await make_image(t, info.get("thumbnail"))
+                    self.png, self.color = await make_image(t, info.get("thumbnail"))
                     self.current, self.started, self.paused_at = t, time.time(), None
                     vc.play(discord.PCMVolumeTransformer(src, self.volume),
                             after=lambda e: (print(f"Fin de lecture, erreur : {e}", flush=True),
@@ -155,6 +155,8 @@ class Player:
                     await self.say(card(f"❌ Impossible de lire **{t['title']}**"))
                     continue
                 await self.send_card()
+                await self.status(t["title"])
+                await refresh_panels()
                 return
             self.current = None
 
@@ -170,6 +172,13 @@ class Player:
                     self.queue.append(dict(self.current))
         self.skipping = False
         await self.next()
+
+    async def status(self, title=None):
+        activity = discord.Activity(type=discord.ActivityType.listening, name=title[:100] if title else "m!play")
+        try:
+            await BOTS[self.idx].change_presence(activity=activity)
+        except Exception as e:
+            print("Statut:", e)
 
     def file(self):
         return discord.File(io.BytesIO(self.png), "np.png")
@@ -232,6 +241,7 @@ class Player:
     async def destroy(self):
         self.record()
         await self.delete_card()
+        await self.status()
         self.queue.clear()
         self.current, self.loop = None, "off"
         players.pop((self.idx, self.guild.id), None)
@@ -257,7 +267,12 @@ def draw_image(title, artist, raw):
         art = Image.new("RGB", (400, 400), (40, 40, 60))
     img = ImageOps.fit(art, (900, 350)).filter(ImageFilter.GaussianBlur(28))
     img = Image.blend(img, Image.new("RGB", img.size, (10, 15, 25)), 0.5)
-    img.paste(ImageOps.fit(art, (280, 280)), (35, 35))
+    mask = Image.new("L", (280, 280), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, 279, 279), 28, fill=255)
+    shadow = Image.new("L", img.size, 0)
+    ImageDraw.Draw(shadow).rounded_rectangle((45, 50, 325, 330), 28, fill=160)
+    img.paste((0, 0, 0), (0, 0), shadow.filter(ImageFilter.GaussianBlur(14)))
+    img.paste(ImageOps.fit(art, (280, 280)), (35, 35), mask)
     d = ImageDraw.Draw(img)
     def line(y, text, size, color):
         font = ImageFont.load_default(size)
@@ -266,12 +281,15 @@ def draw_image(title, artist, raw):
                 text = text[:-1]
             text += "..."
         d.text((345, y), text, font=font, fill=color)
-    line(95, "EN LECTURE", 24, (60, 220, 150))
+    color = art.resize((1, 1)).getpixel((0, 0))
+    peak = max(color) or 1
+    color = tuple(min(255, c * 230 // peak) for c in color)
+    line(95, "EN LECTURE", 24, color)
     line(140, title, 46, "white")
     line(210, artist, 28, (180, 185, 195))
     out = io.BytesIO()
     img.save(out, "PNG")
-    return out.getvalue()
+    return out.getvalue(), discord.Colour.from_rgb(*color)
 
 
 async def make_image(t, url):
@@ -289,7 +307,7 @@ async def make_image(t, url):
 def player_view(p):
     t, paused = p.current, p.paused_at is not None
     view = ui.LayoutView(timeout=None)
-    box = ui.Container()
+    box = ui.Container(accent_colour=p.color)
     box.add_item(ui.MediaGallery(discord.MediaGalleryItem("attachment://np.png")))
     if paused:
         status = f"{E_PAUSE} En pause"
@@ -497,31 +515,146 @@ def guide(n):
     return card(f"## {PAGES[n][0]}", PAGES[n][1], rows=[[select], [prev, num, nxt]])
 
 
+banner_cache = {}
+
+
+def draw_banner(avatars):
+    w, h = 1200, 420
+    img = Image.new("RGB", (w, h))
+    d = ImageDraw.Draw(img)
+    for y in range(h):
+        d.line((0, y, w, y), fill=(10 + y // 14, 18 + y // 9, 55 + y // 4))
+    rnd = random.Random(25)
+    for _ in range(220):
+        x, y, r = rnd.randrange(w), rnd.randrange(h), rnd.choice((1, 2, 2, 3))
+        d.ellipse((x - r, y - r, x + r, y + r), fill=(235, 240, 255))
+    d.ellipse((1070, 60, 1140, 130), fill=(255, 240, 190))
+    d.ellipse((-200, 355, 700, 560), fill=(232, 240, 252))
+    d.ellipse((500, 365, 1450, 570), fill=(245, 248, 255))
+    for x, size in ((55, 1.3), (360, 1.0), (840, 1.0), (1150, 1.3)):
+        d.rectangle((x - 8, 375, x + 8, 400), fill=(100, 60, 35))
+        for k in range(3):
+            top, half = 380 - int((k * 42 + 75) * size), int((62 - k * 13) * size)
+            d.polygon([(x, top), (x - half, top + int(70 * size)), (x + half, top + int(70 * size))],
+                      fill=(30, 120 + k * 15, 70))
+        d.ellipse((x - 9, 380 - int(159 * size) - 9, x + 9, 380 - int(159 * size) + 9), fill=(255, 210, 60))
+    for x in range(0, w, 40):
+        y = 14 + int(22 * abs(((x % 240) - 120) / 120))
+        d.line((x, y, x + 40, 14 + int(22 * abs((((x + 40) % 240) - 120) / 120))), fill=(40, 90, 50), width=3)
+        color = rnd.choice(((235, 60, 70), (255, 200, 60), (70, 200, 120), (80, 160, 255)))
+        d.ellipse((x - 7, y, x + 7, y + 20), fill=color)
+    step = w // (len(avatars) + 1)
+    for n, raw in enumerate(avatars, 1):
+        cx, cy, r = n * step, 235, 105
+        try:
+            face = ImageOps.fit(Image.open(io.BytesIO(raw)).convert("RGB"), (r * 2, r * 2))
+        except Exception:
+            face = Image.new("RGB", (r * 2, r * 2), (88, 101, 242))
+        mask = Image.new("L", face.size, 0)
+        ImageDraw.Draw(mask).ellipse((0, 0, r * 2 - 1, r * 2 - 1), fill=255)
+        d.ellipse((cx - r - 10, cy - r - 10, cx + r + 10, cy + r + 10), fill=(80, 230, 140))
+        img.paste(face, (cx - r, cy - r), mask)
+        # bonnet de Noël
+        d.polygon([(cx - 78, cy - 78), (cx + 20, cy - 172), (cx + 112, cy - 62), (cx + 68, cy - 76)],
+                  fill=(205, 35, 50))
+        d.line((cx - 82, cy - 72, cx + 68, cy - 82), fill=(255, 255, 255), width=28)
+        d.ellipse((cx + 92, cy - 82, cx + 132, cy - 42), fill=(255, 255, 255))
+    out = io.BytesIO()
+    img.save(out, "PNG")
+    return out.getvalue()
+
+
+async def panel_files():
+    if BANNER:
+        return []
+    key = tuple(b.user.display_avatar.url for b in BOTS if b.user)
+    if key not in banner_cache:
+        raws = [await b.user.display_avatar.replace(size=256, format="png").read() for b in BOTS if b.user]
+        banner_cache[key] = await asyncio.to_thread(draw_banner, raws)
+    return [discord.File(io.BytesIO(banner_cache[key]), "noel.png")]
+
+
+class SearchModal(ui.Modal, title="Chercher une musique"):
+    query = ui.TextInput(label="Titre ou artiste", max_length=100)
+
+    async def on_submit(self, i):
+        await i.response.defer(ephemeral=True, thinking=True)
+        tracks = await search(self.query.value)
+        if not tracks:
+            return await i.followup.send("❌ Rien trouvé.", ephemeral=True)
+        await i.followup.send(view=search_view(tracks, i.user, i.channel_id), ephemeral=True)
+
+
 class Panel(ui.LayoutView):
     def __init__(self, guild_id=0):
         super().__init__(timeout=None)
-        box = ui.Container()
-        if BANNER:
-            box.add_item(ui.MediaGallery(discord.MediaGalleryItem(BANNER)))
-        lines, options, free = [], [], 0
+        box = ui.Container(accent_colour=discord.Colour.from_rgb(205, 35, 50))
+        box.add_item(ui.MediaGallery(discord.MediaGalleryItem(BANNER or "attachment://noel.png")))
+        box.add_item(ui.TextDisplay(f"## 🎄 {E_MUSIC} Musique en vocal 🎅\n-# Joyeux Noël ❄️"))
+        box.add_item(ui.Separator())
+        options, free = [], 0
         for idx, bot in enumerate(BOTS):
             name = bot.user.name if bot.user else f"Bot {idx+1}"
             busy = (idx, guild_id) in players
             free += not busy
-            lines.append(f"{'🔴' if busy else E_CHECK} **{name}** {'occupé' if busy else 'libre'}")
+            if busy:
+                vc = players[(idx, guild_id)].vc
+                state = f"🔴 occupé dans <#{vc.channel.id}>" if vc and vc.channel else "🔴 occupé"
+                song = players[(idx, guild_id)].current
+                if song and vc and vc.channel:
+                    ids = [u for u in vc.channel.voice_states if u not in {b.user.id for b in BOTS if b.user}]
+                    who = " ".join(f"<@{u}>" for u in ids[:8])
+                    state += f"\n{E_MUSIC} **{song['title'][:70]}**\n-# 🎧 {who or 'personne'}"
+            else:
+                state = f"{E_CHECK} libre"
+            text = ui.TextDisplay(f"### {name}\n{state}")
+            if bot.user:
+                box.add_item(ui.Section(text, accessory=ui.Thumbnail(bot.user.display_avatar.url)))
+            else:
+                box.add_item(text)
             options.append(discord.SelectOption(label=f"Appeler {name}", value=str(idx), emoji=E_CALL))
-        options.append(discord.SelectOption(label="Voir le guide", value="guide", emoji="📖"))
-        box.add_item(ui.TextDisplay(f"## {E_MUSIC} Musique en vocal"))
+        options.append(discord.SelectOption(label="Voir le guide", value="guide", emoji="🎁"))
         box.add_item(ui.Separator())
-        box.add_item(ui.TextDisplay(f"> {E_CALL} **Bots libres** {free} sur {len(BOTS)}\n> " + "\n> ".join(lines)))
-        box.add_item(ui.Separator())
-        box.add_item(ui.TextDisplay(f"> {E_KEY} **Commandes** `m!play` `m!skip` `m!pause` `m!resume` `m!queue` `m!stop`\n"
+        box.add_item(ui.TextDisplay(f"{E_CALL} **Bots libres** {free} sur {len(BOTS)}\n"
+                                    f"{E_KEY} `m!play` `m!skip` `m!pause` `m!queue` `m!stop` `m!help`\n"
                                     "-# Le bot rejoint ton salon et repart tout seul quand il se vide"))
-        self.select = ui.Select(placeholder="Appeler un bot, ou voir le guide",
+        self.select = ui.Select(placeholder="🎄 Appeler un bot, ou voir le guide",
                                 options=options, custom_id="panel")
         self.select.callback = self.pick
         box.add_item(ui.ActionRow(self.select))
+        buttons = []
+        for label, emoji, cid, action in (("Chercher une musique", "🔍", "panel:search", self.ask),
+                                          ("Ma playlist", E_PLAY, "panel:playlist", self.my_playlist),
+                                          ("Mes stats", "📊", "panel:stats", self.my_stats)):
+            b = ui.Button(label=label, emoji=emoji, custom_id=cid)
+            b.callback = action
+            buttons.append(b)
+        box.add_item(ui.ActionRow(*buttons))
+        guild = main.get_guild(guild_id)
+        if guild:
+            bots = {b.user.id for b in BOTS if b.user}
+            count = sum(u not in bots for ch in guild.voice_channels for u in ch.voice_states)
+            box.add_item(ui.TextDisplay(f"-# {E_VOLUME} {count} en vocal sur le serveur"))
         self.add_item(box)
+
+    async def ask(self, i):
+        await i.response.send_modal(SearchModal())
+
+    async def my_playlist(self, i):
+        await i.response.defer(ephemeral=True, thinking=True)
+        try:
+            msg = await start_playlist(i.user, i.channel_id)
+        except commands.CommandError as e:
+            msg = f"❌ {e}"
+        await i.followup.send(msg, ephemeral=True)
+
+    async def my_stats(self, i):
+        uid = i.user.id
+        secs = db.execute("SELECT COALESCE(SUM(secs),0) FROM plays WHERE user=?", (uid,)).fetchone()[0]
+        likes = db.execute("SELECT COUNT(*) FROM likes WHERE user=?", (uid,)).fetchone()[0]
+        await i.response.send_message(view=card(
+            f"## 📊 Tes stats\n{E_CALL} Vocal : {fmt(total_voc(i.guild_id, uid))}\n"
+            f"{E_MUSIC} Écoute : {fmt(secs)}\n{E_HEART} Titres aimés : {likes}"), ephemeral=True)
 
     async def pick(self, i):
         v = self.select.values[0]
@@ -534,7 +667,7 @@ class Panel(ui.LayoutView):
         except commands.CommandError as e:
             msg = f"❌ {e}"
         await i.followup.send(msg, ephemeral=True)
-        await i.message.edit(view=Panel(i.guild_id))
+        await i.message.edit(view=Panel(i.guild_id), attachments=await panel_files())
 
 
 async def refresh_panels():
@@ -542,7 +675,7 @@ async def refresh_panels():
         ch = main.get_channel(cid)
         if ch:
             try:
-                await ch.get_partial_message(mid).edit(view=Panel(ch.guild.id))
+                await ch.get_partial_message(mid).edit(view=Panel(ch.guild.id), attachments=await panel_files())
             except discord.NotFound:
                 db.execute("DELETE FROM panels WHERE channel=?", (cid,))
                 db.commit()
@@ -559,17 +692,50 @@ def active(ctx):
     return get_player(ctx.author, ctx.channel.id, join=False)
 
 
-@main.command()
+@main.command(aliases=["panel"])
 @commands.has_permissions(manage_guild=True)
-async def panel(ctx):
-    m = await ctx.send(view=Panel(ctx.guild.id))
-    db.execute("REPLACE INTO panels VALUES(?,?)", (ctx.channel.id, m.id))
+async def setup(ctx, channel: discord.TextChannel = None):
+    """Pose le panneau (remplace l'ancien). m!setup [#salon]"""
+    channel = channel or ctx.channel
+    old = db.execute("SELECT message FROM panels WHERE channel=?", (channel.id,)).fetchone()
+    if old:
+        try:
+            await channel.get_partial_message(old[0]).delete()
+        except discord.HTTPException:
+            pass
+    m = await channel.send(view=Panel(ctx.guild.id), files=await panel_files())
+    db.execute("REPLACE INTO panels VALUES(?,?)", (channel.id, m.id))
     db.commit()
+    try:
+        await ctx.message.delete()
+    except discord.HTTPException:
+        pass
 
 
 @main.command()
 async def help(ctx):
-    await ctx.send(view=guide(0))
+    await ctx.send(view=card(
+        f"## {E_KEY} Toutes les commandes",
+        f"### {E_MUSIC} Écouter\n"
+        f"{E_PLAY} `m!play <titre ou lien>` lancer une musique\n"
+        f"{E_PAUSE} `m!pause` `m!resume` pause, reprendre\n"
+        f"{E_NEXT} `m!skip` suivante\n"
+        f"{E_PREVIOUS} `m!previous` précédente\n"
+        f"{E_VOLUME} `m!volume <1-500>` volume\n"
+        f"{E_STOP} `m!stop` tout arrêter",
+        f"### {E_QUEUE} La file\n"
+        "`m!queue` voir la file\n`m!shuffle` mélanger\n"
+        f"{E_LOOP} `m!loop <off|track|queue>` répéter\n"
+        "`m!remove <numéro>` `m!clear` retirer, vider\n`m!nowplaying` musique en cours",
+        f"### {E_HEART} Toi\n"
+        "`m!spotify <lien>` lier ta playlist\n`m!start` `m!start shuffle` la lancer\n"
+        "`m!playlist [@membre]` titres aimés\n"
+        f"{E_LYRICS} `m!lyrics` paroles\n`m!wrapped` tes stats d'écoute",
+        f"### {E_CHECK} Vocal\n"
+        "`m!voc` qui est en vocal\n`m!top` top du temps vocal\n`m!stats [@membre]` temps d'un membre\n"
+        "`m!roulette` `m!rouletteoff` roulette vocale (admin)",
+        f"### {E_SETTINGS} Réglages\n"
+        "`m!setup [#salon]` poser le panneau (admin)\n`m!test` tester le son\n`m!help` cette liste"))
 
 
 @main.command(aliases=["p"])
@@ -906,27 +1072,47 @@ async def spotify(ctx, link: str):
     await reply(ctx, f"{E_CHECK} Playlist liée. Rejoins un vocal et tape `m!start`")
 
 
-@main.command()
-async def start(ctx, mode: str = ""):
-    row = db.execute("SELECT playlist FROM spotify WHERE user=?", (ctx.author.id,)).fetchone()
+async def start_playlist(member, channel_id, shuffle=False):
+    row = db.execute("SELECT playlist FROM spotify WHERE user=?", (member.id,)).fetchone()
     if not row:
-        return await reply(ctx, "Lie d'abord ta playlist : `m!spotify <lien>`")
-    p = await get_player(ctx.author, ctx.channel.id)
-    p.text_id = ctx.channel.id
-    async with ctx.typing():
-        try:
-            tracks = await spotify_tracks(row[0])
-        except Exception as e:
-            print("Spotify:", repr(e), flush=True)
-            return await reply(ctx, "❌ Playlist illisible (vérifie qu'elle est publique).")
+        return "Lie d'abord ta playlist : `m!spotify <lien>`"
+    try:
+        tracks = await spotify_tracks(row[0])
+    except Exception as e:
+        print("Spotify:", repr(e), flush=True)
+        return "❌ Playlist illisible (vérifie qu'elle est publique)."
     if not tracks:
-        return await reply(ctx, "❌ Playlist vide.")
-    if mode == "shuffle":
+        return "❌ Playlist vide."
+    p = await get_player(member, channel_id)
+    p.text_id = channel_id
+    if shuffle:
         random.shuffle(tracks)
     p.queue += tracks
-    await reply(ctx, f"{E_MUSIC} {len(tracks)} musiques de ta playlist ajoutées")
     await p.next()
     await p.update_card()
+    return f"{E_MUSIC} {len(tracks)} musiques de ta playlist ajoutées"
+
+
+@main.command()
+async def start(ctx, mode: str = ""):
+    async with ctx.typing():
+        msg = await start_playlist(ctx.author, ctx.channel.id, mode == "shuffle")
+    await reply(ctx, msg)
+
+
+panel_task = None
+
+
+@main.listen("on_voice_state_update")
+async def panel_count(member, before, after):
+    """Met le panneau à jour au plus une fois toutes les 30 s."""
+    global panel_task
+    if before.channel == after.channel or (panel_task and not panel_task.done()):
+        return
+    async def later():
+        await asyncio.sleep(30)
+        await refresh_panels()
+    panel_task = asyncio.create_task(later())
 
 
 # ---------- Événements et lancement ----------
