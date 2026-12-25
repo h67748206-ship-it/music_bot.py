@@ -1,4 +1,4 @@
-import io, os, re, sys, time, random, asyncio, sqlite3, tempfile
+import io, json, os, re, sys, time, random, asyncio, sqlite3, tempfile
 import aiohttp, discord, imageio_ffmpeg, yt_dlp
 from aiohttp import web
 from discord import ui
@@ -877,6 +877,56 @@ async def spin(member, before, after):
             await member.move_to(random.choice(choices), reason="Roulette vocale")
         except discord.HTTPException as e:
             print("Roulette:", e)
+
+
+# ---------- Playlist Spotify ----------
+db.execute("CREATE TABLE IF NOT EXISTS spotify(user INT PRIMARY KEY, playlist TEXT)")
+
+
+async def spotify_tracks(pid):
+    """Lit une playlist publique via le lecteur intégré de Spotify (non officiel)."""
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15),
+                                     headers={"User-Agent": "Mozilla/5.0"}) as s:
+        async with s.get(f"https://open.spotify.com/embed/playlist/{pid}") as r:
+            page = await r.text()
+    data = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', page, re.S)
+    entity = json.loads(data.group(1))["props"]["pageProps"]["state"]["data"]["entity"]
+    return [{"title": t["title"], "artist": t.get("subtitle") or "Inconnu",
+             "duration": (t.get("duration") or 0) // 1000,
+             "url": f"scsearch1:{t['title']} {t.get('subtitle', '')}"} for t in entity["trackList"]]
+
+
+@main.command()
+async def spotify(ctx, link: str):
+    m = re.search(r"open\.spotify\.com/(?:intl-[\w-]+/)?playlist/([A-Za-z0-9]+)", link)
+    if not m:
+        return await reply(ctx, "❌ Colle un lien du type `https://open.spotify.com/playlist/…`")
+    db.execute("REPLACE INTO spotify VALUES(?,?)", (ctx.author.id, m.group(1)))
+    db.commit()
+    await reply(ctx, f"{E_CHECK} Playlist liée. Rejoins un vocal et tape `m!start`")
+
+
+@main.command()
+async def start(ctx, mode: str = ""):
+    row = db.execute("SELECT playlist FROM spotify WHERE user=?", (ctx.author.id,)).fetchone()
+    if not row:
+        return await reply(ctx, "Lie d'abord ta playlist : `m!spotify <lien>`")
+    p = await get_player(ctx.author, ctx.channel.id)
+    p.text_id = ctx.channel.id
+    async with ctx.typing():
+        try:
+            tracks = await spotify_tracks(row[0])
+        except Exception as e:
+            print("Spotify:", repr(e), flush=True)
+            return await reply(ctx, "❌ Playlist illisible (vérifie qu'elle est publique).")
+    if not tracks:
+        return await reply(ctx, "❌ Playlist vide.")
+    if mode == "shuffle":
+        random.shuffle(tracks)
+    p.queue += tracks
+    await reply(ctx, f"{E_MUSIC} {len(tracks)} musiques de ta playlist ajoutées")
+    await p.next()
+    await p.update_card()
 
 
 # ---------- Événements et lancement ----------
