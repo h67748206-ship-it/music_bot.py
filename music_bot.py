@@ -69,6 +69,9 @@ async def extract(query, flat=True):
     return await asyncio.to_thread(run)
 
 
+download_lock = asyncio.Semaphore(1)
+
+
 async def download(url, name):
     """Télécharge la musique : FFmpeg lit ensuite un fichier local."""
     opts = {**YDL, "extract_flat": False, "noplaylist": True, "overwrites": True,
@@ -83,7 +86,8 @@ async def download(url, name):
             if not os.path.exists(path):
                 raise RuntimeError("fichier absent (trop gros ?)")
             return info, path
-    return await asyncio.to_thread(run)
+    async with download_lock:
+        return await asyncio.to_thread(run)
 
 
 class Player:
@@ -135,7 +139,7 @@ class Player:
                     size = os.path.getsize(path)
                     print(f"Fichier prêt : {t['title']} ({size // 1024} Ko)", flush=True)
                     src = discord.FFmpegPCMAudio(path, executable=FFMPEG, stderr=sys.stderr,
-                                                 before_options="-loglevel warning", options="-vn")
+                                                 before_options="-loglevel warning -threads 1", options="-vn")
                     loop = asyncio.get_running_loop()
                     t["duration"] = info.get("duration") or t.get("duration") or 0
                     self.png, self.color = await make_image(t, info.get("thumbnail"))
@@ -641,9 +645,14 @@ class Panel(ui.LayoutView):
         await i.response.send_modal(SearchModal())
 
     async def my_playlist(self, i):
+        lists = my_lists(i.user.id)
+        if not lists:
+            return await i.response.send_message("Ajoute une playlist : `m!spotify <lien>`", ephemeral=True)
+        if len(lists) > 1:
+            return await i.response.send_message(view=playlist_menu(i.user, i.channel_id), ephemeral=True)
         await i.response.defer(ephemeral=True, thinking=True)
         try:
-            msg = await start_playlist(i.user, i.channel_id)
+            msg = await start_playlist(i.user, i.channel_id, lists[0][0])
         except commands.CommandError as e:
             msg = f"❌ {e}"
         await i.followup.send(msg, ephemeral=True)
@@ -728,7 +737,7 @@ async def help(ctx):
         f"{E_LOOP} `m!loop <off|track|queue>` répéter\n"
         "`m!remove <numéro>` `m!clear` retirer, vider\n`m!nowplaying` musique en cours",
         f"### {E_HEART} Toi\n"
-        "`m!spotify <lien>` lier ta playlist\n`m!start` `m!start shuffle` la lancer\n"
+        "`m!spotify <lien> [nom]` ajouter une playlist\n`m!start [nom] [shuffle]` choisir et lancer\n`m!unlink <nom>` retirer\n"
         "`m!playlist [@membre]` titres aimés\n"
         f"{E_LYRICS} `m!lyrics` paroles\n`m!wrapped` tes stats d'écoute",
         f"### {E_CHECK} Vocal\n"
@@ -1046,7 +1055,7 @@ async def spin(member, before, after):
 
 
 # ---------- Playlist Spotify ----------
-db.execute("CREATE TABLE IF NOT EXISTS spotify(user INT PRIMARY KEY, playlist TEXT)")
+db.execute("CREATE TABLE IF NOT EXISTS playlists(user INT, id TEXT, name TEXT, PRIMARY KEY(user,id))")
 
 
 async def spotify_tracks(pid):
@@ -1057,27 +1066,53 @@ async def spotify_tracks(pid):
             page = await r.text()
     data = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', page, re.S)
     entity = json.loads(data.group(1))["props"]["pageProps"]["state"]["data"]["entity"]
-    return [{"title": t["title"], "artist": t.get("subtitle") or "Inconnu",
+    name = entity.get("name") or entity.get("title") or "Ma playlist"
+    return name, [{"title": t["title"], "artist": t.get("subtitle") or "Inconnu",
              "duration": (t.get("duration") or 0) // 1000,
              "url": f"scsearch1:{t['title']} {t.get('subtitle', '')}"} for t in entity["trackList"]]
 
 
 @main.command()
-async def spotify(ctx, link: str):
+async def spotify(ctx, link: str, *, name: str = ""):
     m = re.search(r"open\.spotify\.com/(?:intl-[\w-]+/)?playlist/([A-Za-z0-9]+)", link)
     if not m:
         return await reply(ctx, "❌ Colle un lien du type `https://open.spotify.com/playlist/…`")
-    db.execute("REPLACE INTO spotify VALUES(?,?)", (ctx.author.id, m.group(1)))
+    async with ctx.typing():
+        try:
+            found, tracks = await spotify_tracks(m.group(1))
+        except Exception as e:
+            print("Spotify:", repr(e), flush=True)
+            return await reply(ctx, "❌ Playlist illisible (vérifie qu'elle est publique).")
+    name = (name or found)[:80]
+    db.execute("REPLACE INTO playlists VALUES(?,?,?)", (ctx.author.id, m.group(1), name))
     db.commit()
-    await reply(ctx, f"{E_CHECK} Playlist liée. Rejoins un vocal et tape `m!start`")
+    await reply(ctx, f"{E_CHECK} **{name}** ajoutée ({len(tracks)} titres). Tape `m!start`")
 
 
-async def start_playlist(member, channel_id, shuffle=False):
-    row = db.execute("SELECT playlist FROM spotify WHERE user=?", (member.id,)).fetchone()
-    if not row:
-        return "Lie d'abord ta playlist : `m!spotify <lien>`"
+def my_lists(uid):
+    return db.execute("SELECT id, name FROM playlists WHERE user=? LIMIT 25", (uid,)).fetchall()
+
+
+def playlist_menu(user, channel_id, shuffle=False):
+    select = ui.Select(placeholder="Choisis ta playlist", options=[
+        discord.SelectOption(label=name[:100], value=pid, emoji=E_MUSIC) for pid, name in my_lists(user.id)])
+
+    async def pick(i):
+        if i.user.id != user.id:
+            return await i.response.send_message("Ce n'est pas ton menu.", ephemeral=True)
+        await i.response.defer(ephemeral=True, thinking=True)
+        try:
+            msg = await start_playlist(i.user, channel_id, select.values[0], shuffle)
+        except commands.CommandError as e:
+            msg = f"❌ {e}"
+        await i.followup.send(msg, ephemeral=True)
+    select.callback = pick
+    return card(f"## {E_QUEUE} Tes playlists", rows=[[select]])
+
+
+async def start_playlist(member, channel_id, pid, shuffle=False):
     try:
-        tracks = await spotify_tracks(row[0])
+        name, tracks = await spotify_tracks(pid)
     except Exception as e:
         print("Spotify:", repr(e), flush=True)
         return "❌ Playlist illisible (vérifie qu'elle est publique)."
@@ -1087,17 +1122,32 @@ async def start_playlist(member, channel_id, shuffle=False):
     p.text_id = channel_id
     if shuffle:
         random.shuffle(tracks)
-    p.queue += tracks
+    p.queue[:] = tracks  # remplace la file par la playlist choisie
     await p.next()
     await p.update_card()
-    return f"{E_MUSIC} {len(tracks)} musiques de ta playlist ajoutées"
+    return f"{E_MUSIC} **{name}** : {len(tracks)} titres dans la file"
 
 
 @main.command()
-async def start(ctx, mode: str = ""):
+async def start(ctx, *, choice: str = ""):
+    shuffle = "shuffle" in choice.lower().split()
+    wanted = " ".join(w for w in choice.split() if w.lower() != "shuffle").lower()
+    lists = my_lists(ctx.author.id)
+    if not lists:
+        return await reply(ctx, "Ajoute d'abord une playlist : `m!spotify <lien>`")
+    matches = [pid for pid, name in lists if wanted and wanted in name.lower()]
+    if not matches and len(lists) > 1:
+        return await ctx.send(view=playlist_menu(ctx.author, ctx.channel.id, shuffle))
     async with ctx.typing():
-        msg = await start_playlist(ctx.author, ctx.channel.id, mode == "shuffle")
+        msg = await start_playlist(ctx.author, ctx.channel.id, matches[0] if matches else lists[0][0], shuffle)
     await reply(ctx, msg)
+
+
+@main.command()
+async def unlink(ctx, *, name: str):
+    gone = db.execute("DELETE FROM playlists WHERE user=? AND lower(name)=lower(?)", (ctx.author.id, name)).rowcount
+    db.commit()
+    await reply(ctx, "🗑️ Playlist retirée" if gone else "❌ Aucune playlist à ce nom.")
 
 
 panel_task = None
