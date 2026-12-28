@@ -744,7 +744,7 @@ async def help(ctx):
         "`m!voc` qui est en vocal\n`m!top` top du temps vocal\n`m!stats [@membre]` temps d'un membre\n"
         "`m!roulette` `m!rouletteoff` roulette vocale (admin)",
         f"### {E_SETTINGS} Réglages\n"
-        "`m!setup [#salon]` poser le panneau (admin)\n`m!test` tester le son\n`m!help` cette liste"))
+        "`m!setup [#salon]` poser le panneau (admin)\n`m!test` tester le son\n`m!nomoove @membre` `m!nomoovelist` anti move/mute (propriétaire)\\n`m!help` cette liste"))
 
 
 @main.command(aliases=["p"])
@@ -1163,6 +1163,90 @@ async def panel_count(member, before, after):
         await asyncio.sleep(30)
         await refresh_panels()
     panel_task = asyncio.create_task(later())
+
+
+# ---------- Anti move / mute ----------
+OWNER_ID = int(os.getenv("OWNER_ID") or 1535245254209577060)
+db.execute("CREATE TABLE IF NOT EXISTS nomove(guild INT, user INT, PRIMARY KEY(guild,user))")
+move_counts = {}  # entrée du journal d'audit -> nombre de déplacements déjà vus
+
+
+def protected(gid, uid):
+    return uid == OWNER_ID or db.execute("SELECT 1 FROM nomove WHERE guild=? AND user=?", (gid, uid)).fetchone()
+
+
+async def moved_by(guild, channel):
+    """Qui vient de déplacer quelqu'un vers ce salon ? None si personne."""
+    found = None
+    async for e in guild.audit_logs(limit=10, action=discord.AuditLogAction.member_move):
+        count = getattr(e.extra, "count", 1)
+        old = move_counts.get(e.id)
+        move_counts[e.id] = count
+        fresh = (discord.utils.utcnow() - e.created_at).total_seconds() < 15
+        if getattr(e.extra.channel, "id", None) == channel.id and (count > old if old else fresh):
+            found = found or e.user_id
+    return found
+
+
+@main.listen("on_ready")
+async def prime_audit():
+    for g in main.guilds:
+        try:
+            async for e in g.audit_logs(limit=20, action=discord.AuditLogAction.member_move):
+                move_counts[e.id] = getattr(e.extra, "count", 1)
+        except discord.HTTPException:
+            print("Anti-move : permission « Voir les logs du serveur » manquante")
+
+
+@main.listen("on_voice_state_update")
+async def guard(member, before, after):
+    if not after.channel or not protected(member.guild.id, member.id):
+        return
+    try:
+        fix = {}
+        if after.mute:
+            fix["mute"] = False
+        if after.deaf:
+            fix["deafen"] = False
+        if fix:
+            await member.edit(**fix, reason="Protection nomoove")
+        if before.channel and before.channel != after.channel:
+            await asyncio.sleep(1)  # laisse le journal d'audit se mettre à jour
+            author = await moved_by(member.guild, after.channel)
+            bots = {b.user.id for b in BOTS if b.user}
+            if author and author not in bots and author not in (OWNER_ID, member.id):
+                await member.move_to(before.channel, reason="Protection nomoove")
+    except discord.HTTPException as e:
+        print("Anti-move:", e)
+
+
+def owner_only():
+    async def check(ctx):
+        if ctx.author.id != OWNER_ID:
+            raise commands.CheckFailure("Commande réservée au propriétaire.")
+        return True
+    return commands.check(check)
+
+
+@main.command(aliases=["nomove"])
+@owner_only()
+async def nomoove(ctx, member: discord.Member):
+    """Ajoute ou retire un membre de la liste protégée."""
+    key = (ctx.guild.id, member.id)
+    if db.execute("DELETE FROM nomove WHERE guild=? AND user=?", key).rowcount:
+        msg = f"🔓 <@{member.id}> n'est plus protégé"
+    else:
+        db.execute("INSERT INTO nomove VALUES(?,?)", key)
+        msg = f"{E_CHECK} <@{member.id}> est protégé (move et mute)"
+    db.commit()
+    await reply(ctx, msg)
+
+
+@main.command()
+@owner_only()
+async def nomoovelist(ctx):
+    rows = db.execute("SELECT user FROM nomove WHERE guild=?", (ctx.guild.id,)).fetchall()
+    await reply(ctx, f"## {E_SETTINGS} Protégés\n<@{OWNER_ID}> (toi)\n" + "\n".join(f"<@{r[0]}>" for r in rows))
 
 
 # ---------- Événements et lancement ----------
